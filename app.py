@@ -5,6 +5,134 @@ import os
 app = Flask(__name__)
 
 # ============================================================
+# AUTHENTICATION (SQLite + secure password hashes + sessions)
+# ============================================================
+
+import sqlite3
+import secrets
+from datetime import timedelta
+from flask import session, redirect, url_for, flash
+from werkzeug.security import generate_password_hash, check_password_hash
+
+# Set FLASK_SECRET_KEY in the deployment environment.
+# The fallback keeps local development working, but sessions reset on restart.
+app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("COOKIE_SECURE", "0") == "1"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=8)
+
+AUTH_DB = os.path.join(DATA_DIR, "users.db")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+def get_auth_db():
+    connection = sqlite3.connect(AUTH_DB)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+def init_auth_db():
+    with get_auth_db() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+def user_count():
+    with get_auth_db() as connection:
+        return connection.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+def csrf_token():
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_urlsafe(32)
+    return session["csrf_token"]
+
+@app.context_processor
+def inject_template_security():
+    return {
+        "csrf_token": csrf_token(),
+        "logged_in_username": session.get("username")
+    }
+
+@app.before_request
+def require_login_and_csrf():
+    public_endpoints = {"static", "login", "setup", "health"}
+    if request.endpoint in public_endpoints:
+        pass
+    elif not session.get("user_id"):
+        if request.path == "/":
+            return redirect(url_for("login"))
+        return jsonify({"success": False, "message": "Please log in."}), 401
+
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        supplied_token = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token", "")
+        expected_token = session.get("csrf_token", "")
+        if not expected_token or not secrets.compare_digest(supplied_token, expected_token):
+            return jsonify({"success": False, "message": "Invalid or missing security token. Refresh and try again."}), 400
+
+@app.route("/setup", methods=["GET", "POST"])
+def setup():
+    if user_count() > 0:
+        return redirect(url_for("login"))
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        if len(username) < 3 or len(username) > 80:
+            flash("Username must contain 3 to 80 characters.", "danger")
+        elif len(password) < 12:
+            flash("Use a password with at least 12 characters.", "danger")
+        else:
+            try:
+                with get_auth_db() as connection:
+                    cursor = connection.execute(
+                        "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                        (username, generate_password_hash(password))
+                    )
+                    user_id = cursor.lastrowid
+                session.clear()
+                session["user_id"] = user_id
+                session["username"] = username
+                session.permanent = True
+                csrf_token()
+                return redirect(url_for("home"))
+            except sqlite3.IntegrityError:
+                flash("That username is already in use.", "danger")
+    return render_template("setup.html")
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if user_count() == 0:
+        return redirect(url_for("setup"))
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        with get_auth_db() as connection:
+            user = connection.execute(
+                "SELECT id, username, password_hash FROM users WHERE username = ?",
+                (username,)
+            ).fetchone()
+        if user and check_password_hash(user["password_hash"], password):
+            session.clear()
+            session["user_id"] = user["id"]
+            session["username"] = user["username"]
+            session.permanent = True
+            csrf_token()
+            return redirect(url_for("home"))
+        flash("Invalid username or password.", "danger")
+    return render_template("login.html")
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+init_auth_db()
+
+
+# ============================================================
 # PATHS
 # ============================================================
 
